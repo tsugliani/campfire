@@ -99,6 +99,7 @@ Commands use Typer subgroups: `link_app` (single-link ops), `site_app` (site man
 - `LLM_TIMEOUT` env var (seconds) overrides the request timeout. Resolution: `$LLM_TIMEOUT` if set, else the caller's `timeout` arg, else 120. `site suggest-aliases` passes 600 by default since clustering the whole vocabulary on a large local model can exceed 2 minutes.
 - Requests retry 3 times on failure, with timing and payload info on errors
 - Temperature: 0.1 for deterministic tag suggestions
+- `clean_description_with_llm` runs in every `fetch_metadata` success path (generic, YouTube, X) before tagging: strips ads/promotions verbatim-preserving the rest, rewrites the description from page content if it isn't about the title, returns "" on `NONE`, and keeps the original if the LLM is unavailable
 - Recommended: `qwen2.5-72b-instruct` for best accuracy, `qwen2.5-14b-instruct` for speed
 
 ## Hugo templates

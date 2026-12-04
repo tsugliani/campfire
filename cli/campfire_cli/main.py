@@ -1698,6 +1698,46 @@ Return ONLY a comma-separated list. Nothing else."""
 
 
 
+def clean_description_with_llm(title: str, description: str, text_snippet: str) -> str:
+    """Strip ads/promotions from a description and make sure it matches the title.
+
+    Returns the original description if no LLM is configured or the call fails,
+    and "" if the LLM finds nothing relevant to say about the title."""
+    if not description.strip() and not text_snippet.strip():
+        return description
+    prompt = f"""You clean up the description of a link shared on a tech-links website.
+
+1. REMOVE every advertisement or promotion: sponsor mentions, discount/promo codes, affiliate links,
+   "subscribe/follow/join my newsletter/Patreon/Discord" calls, merch, course or product pitches unrelated to the topic.
+2. KEEP everything else word for word: do NOT rephrase, summarize or translate it. Keep chapter
+   timestamps, line breaks and links that are about the topic exactly as they are.
+3. The description MUST be about the title. If, after step 1, it is empty or not about the title
+   (e.g. a generic site blurb, cookie notice, unrelated text), write a factual 1-2 sentence
+   description of the page from the page content instead.
+4. If there is nothing relevant to say, return exactly: NONE
+
+Title: {title}
+
+Description:
+{description}
+
+Page content:
+{text_snippet[:_llm_max_chars()]}
+
+Return ONLY the final description text, with no preamble, quotes or explanation."""
+
+    raw = _llm_chat(prompt, "Cleaning description...")
+    if raw is None:
+        return description
+    cleaned = re.sub(r"^(?:Final\s*)?Description\s*:\s*", "", raw.strip(), flags=re.IGNORECASE).strip().strip("`")
+    if cleaned.upper() == "NONE":
+        console.print("[yellow]LLM found no description relevant to the title — leaving it empty.[/yellow]")
+        return ""
+    if cleaned != description.strip():
+        console.print("[green]LLM cleaned the description.[/green]")
+    return cleaned
+
+
 def _fetch_via_wayback(url: str) -> httpx.Response | None:
     """Fetch an archived snapshot of url from the Wayback Machine, for sites that
     block live scraping (e.g. Cloudflare bot management) but allow archived reads."""
@@ -1725,6 +1765,7 @@ def fetch_metadata(url: str) -> dict:
         with console.status(f"Fetching X post [cyan]{url}[/cyan]..."):
             tw = _fetch_twitter_metadata(url)
         if tw:
+            tw["description"] = clean_description_with_llm(tw["title"], tw["description"], tw["description"])
             existing_tags = get_existing_tags()
             tags = suggest_tags_with_llm(tw["title"], tw["description"], tw["description"], existing_tags)
             return {"title": tw["title"], "description": tw["description"], "tags": tags, "_soup": None, "_source": "SUCCESS (X)"}
@@ -1737,6 +1778,7 @@ def fetch_metadata(url: str) -> dict:
         if yt:
             soup = yt.get("_soup")
             page_text = soup.get_text(separator=" ", strip=True) if soup else ""
+            yt["description"] = clean_description_with_llm(yt["title"], yt["description"], page_text)
             existing_tags = get_existing_tags()
             tags = suggest_tags_with_llm(yt["title"], yt["description"], page_text, existing_tags)
             return {"title": yt["title"], "description": yt["description"], "tags": tags, "_soup": soup, "_source": "SUCCESS (YouTube)"}
@@ -1836,6 +1878,7 @@ def fetch_metadata(url: str) -> dict:
 
     # Extract page text for analysis (capped — LLM prompt only uses 8000 chars)
     page_text = soup.get_text(separator=" ", strip=True)
+    description = clean_description_with_llm(title, description, page_text)
     # Gather existing tags for consistency
     existing_tags = get_existing_tags()
 
@@ -3009,6 +3052,16 @@ def queue_process(
                     _delete_link_files(old_md, old_slug)
 
             meta = fetch_metadata(url)
+            if meta.get("_source") == "FAIL (403 block)":
+                # Blocked and no Wayback copy: a post titled with its own URL is junk, so don't create one.
+                job["status"] = "failed"
+                job["fetch_status"] = meta["_source"]
+                job.pop("permalink", None)
+                fail += 1
+                console.print("  [red]Skipped:[/red] 403 block, no post created")
+                _queue_write(jobs)
+                console.print("")
+                continue
             title = meta["title"] or url
             fp = _finalize_link(
                 url, title, meta["description"], meta["tags"],
