@@ -1544,11 +1544,34 @@ def _format_elapsed(elapsed: float) -> str:
     return f"{mins}m {secs:02d}s" if mins else f"{elapsed:.1f}s"
 
 
+# Reasons for LLM failures since the last fetch_metadata() started, so the fetch
+# status can report them instead of claiming a plain SUCCESS.
+_llm_failures: list[str] = []
+
+
+def _success_source(source: str) -> str:
+    """Fetch status for a page that was fetched, flagging any failed LLM step."""
+    if _llm_failures:
+        return f"PARTIAL ({source}, LLM failed: {', '.join(dict.fromkeys(_llm_failures))})"
+    return f"SUCCESS ({source})"
+
+
+def _fetch_status_style(status: str) -> str:
+    """Rich color for a fetch status string."""
+    for prefix, style in (("FAIL", "red"), ("PARTIAL", "yellow"), ("SUCCESS", "green")):
+        if status.startswith(prefix):
+            return style
+    return "dim"
+
+
 def _llm_chat(prompt: str, status_msg: str = "Thinking...", timeout: float | None = None, max_tokens: int | None = None, include_reasoning: bool = False) -> str | None:
     """Send a chat completion request to an OpenAI-compatible endpoint.
 
     Timeout (seconds) resolves to: $LLM_TIMEOUT if set, else the `timeout`
     arg, else 120. Big calls like tag clustering pass a larger default.
+
+    Returns None on failure, including an answer cut off by the token limit or
+    left empty. The reasoning trace is only returned with `include_reasoning`.
     """
     env_t = os.environ.get("LLM_TIMEOUT", "").strip()
     req_timeout = float(env_t) if env_t else (timeout or 120.0)
@@ -1614,10 +1637,8 @@ def _llm_chat(prompt: str, status_msg: str = "Thinking...", timeout: float | Non
                 raise error_holder[0]
 
             data = result_holder[0]
-            msg = data["choices"][0]["message"]
-            # Reasoning models (qwen3, etc.) sometimes return empty
-            # "content" and put everything in "reasoning_content"; fall
-            # back to it so callers still get the model's text.
+            choice = data["choices"][0]
+            msg = choice["message"]
             content = (msg.get("content") or "").strip()
             reasoning = (msg.get("reasoning_content") or "").strip()
             if include_reasoning:
@@ -1625,7 +1646,20 @@ def _llm_chat(prompt: str, status_msg: str = "Thinking...", timeout: float | Non
                 # thinking trace; return both so callers can parse either.
                 result = (content + "\n" + reasoning).strip()
             else:
-                result = content or reasoning
+                # Never pass the reasoning trace off as the answer: a model that
+                # runs out of context mid-thought returns only that. Retrying
+                # the same prompt would hit the same limit.
+                problem = None
+                if choice.get("finish_reason") == "length":
+                    problem = "output cut off"
+                elif not content:
+                    problem = "empty answer"
+                if problem:
+                    _llm_failures.append(problem)
+                    console.print(f"[yellow]LLM {problem} after {timer_str} — ignoring it "
+                                  "(check the model's context length and LLM_MAX_CHARS).[/yellow]")
+                    return None
+                result = content
             console.print(f"[dim]LLM responded in {timer_str}[/dim]")
             return result
         except Exception as e:
@@ -1642,6 +1676,9 @@ def _llm_chat(prompt: str, status_msg: str = "Thinking...", timeout: float | Non
                 console.print(f"[dim]URL: {base_url}/chat/completions[/dim]")
                 console.print(f"[dim]Model: {model} | Temperature: {payload['temperature']} | Prompt length: {len(prompt)} chars[/dim]")
                 console.print(f"[dim]Prompt: {prompt_preview}[/dim]")
+                _llm_failures.append(
+                    f"HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) else type(e).__name__
+                )
                 return None
 
 
@@ -1655,6 +1692,11 @@ def _clean_llm_tag_response(raw: str) -> list[str]:
     raw = raw.strip("[]\"'")
     # Split and clean
     return [t.strip().strip("\"'").lower() for t in raw.split(",") if t.strip().strip("\"'")]
+
+
+def _is_plausible_tag(tag: str, vocab: set[str]) -> bool:
+    """True for a short single word, or a phrase that canonicalizes to a known tag."""
+    return bool(re.fullmatch(r"\w[\w.+#/-]{0,29}", tag)) or normalize_tag(tag, vocab) in vocab
 
 
 def _llm_max_chars() -> int:
@@ -1690,7 +1732,13 @@ Return ONLY a comma-separated list. Nothing else."""
     raw = _llm_chat(prompt, "Suggesting tags...")
     if not raw:
         return []
-    tags = _clean_llm_tag_response(raw)[:6]
+    # Drop prose that the comma split would otherwise turn into tags.
+    known = set(existing_tags) | ALLOWED_TAGS
+    tags = [t for t in _clean_llm_tag_response(raw) if _is_plausible_tag(t, known)][:6]
+    if not tags:
+        _llm_failures.append("no usable tags")
+        console.print("[yellow]LLM returned no usable tags.[/yellow]")
+        return []
     # Canonicalize against the existing vocabulary so we don't grow new variants.
     tags = normalize_tag_list(tags, set(existing_tags))
     console.print(f"[green]LLM suggested tags:[/green] {', '.join(tags)}")
@@ -1760,6 +1808,7 @@ def _fetch_via_wayback(url: str) -> httpx.Response | None:
 
 def fetch_metadata(url: str) -> dict:
     """Fetch URL and extract title, description, tags."""
+    _llm_failures.clear()
     # Twitter/X-specific: use oEmbed API (site blocks scrapers)
     if _is_twitter_url(url):
         with console.status(f"Fetching X post [cyan]{url}[/cyan]..."):
@@ -1768,7 +1817,7 @@ def fetch_metadata(url: str) -> dict:
             tw["description"] = clean_description_with_llm(tw["title"], tw["description"], tw["description"])
             existing_tags = get_existing_tags()
             tags = suggest_tags_with_llm(tw["title"], tw["description"], tw["description"], existing_tags)
-            return {"title": tw["title"], "description": tw["description"], "tags": tags, "_soup": None, "_source": "SUCCESS (X)"}
+            return {"title": tw["title"], "description": tw["description"], "tags": tags, "_soup": None, "_source": _success_source("X")}
         console.print("[yellow]Could not fetch X metadata, falling back to generic fetch.[/yellow]")
 
     # YouTube-specific: use oEmbed + scrape for accurate video metadata
@@ -1781,7 +1830,7 @@ def fetch_metadata(url: str) -> dict:
             yt["description"] = clean_description_with_llm(yt["title"], yt["description"], page_text)
             existing_tags = get_existing_tags()
             tags = suggest_tags_with_llm(yt["title"], yt["description"], page_text, existing_tags)
-            return {"title": yt["title"], "description": yt["description"], "tags": tags, "_soup": soup, "_source": "SUCCESS (YouTube)"}
+            return {"title": yt["title"], "description": yt["description"], "tags": tags, "_soup": soup, "_source": _success_source("YouTube")}
         console.print("[yellow]Could not fetch YouTube metadata, falling back to generic fetch.[/yellow]")
 
     source = "generic"
@@ -1885,7 +1934,7 @@ def fetch_metadata(url: str) -> dict:
     # Tags: always use LLM for consistent tagging
     tags = suggest_tags_with_llm(title, description, page_text, existing_tags)
 
-    return {"title": title, "description": description, "tags": tags, "_soup": soup, "_source": f"SUCCESS ({source})"}
+    return {"title": title, "description": description, "tags": tags, "_soup": soup, "_source": _success_source(source)}
 
 
 def _detect_email() -> str | None:
@@ -2990,7 +3039,7 @@ def queue_list() -> None:
                 _md, fm, _slug = found
                 title = (fm.get("title") or "")[:60]
                 tags = ", ".join(fm.get("tags") or [])
-        fetch_style = "red" if fetch_status.startswith("FAIL") else "green" if fetch_status.startswith("SUCCESS") else "dim"
+        fetch_style = _fetch_status_style(fetch_status)
         table.add_row(
             str(i), f"[{style.get(st, 'white')}]{st}[/]", j.get("url", ""),
             title, tags, f"[{fetch_style}]{fetch_status}[/]" if fetch_status else "",
@@ -3109,7 +3158,7 @@ def _print_batch_summary(jobs: list[dict]) -> None:
             continue
         _md, fm, _slug = found
         status = j.get("fetch_status", "—")
-        status_style = "red" if status.startswith("FAIL") else "green" if status.startswith("SUCCESS") else "dim"
+        status_style = _fetch_status_style(status)
         table.add_row(
             j["permalink"], (fm.get("title") or "")[:60], ", ".join(fm.get("tags") or []),
             f"[{status_style}]{status}[/]",
@@ -3223,7 +3272,7 @@ def queue_review(
             url = fm.get("url_link", "")
             meta = fetch_metadata(url)
             source = meta.get("_source", "—")
-            style = "red" if source.startswith("FAIL") else "green"
+            style = _fetch_status_style(source)
             console.print(f"Fetch status: [{style}]{source}[/]")
 
             if meta.get("title"):

@@ -748,3 +748,51 @@ def test_expand_youtube_links_restores_truncated_urls_after_emoji():
              "onTap": {"innertubeCommand": {"commandMetadata": {"webCommandMetadata": {"url": redirect}}}}}]
     assert main._expand_youtube_links({"content": content, "commandRuns": runs}) == \
         "🎹 see https://github.com/a/ponytail\nok https://x.io"
+
+
+# LLM answers that must not reach a post
+_LLM_CFG = ("http://llm/v1", "no-key", "m")
+
+
+def _llm_reply(content, reasoning="", finish="stop"):
+    resp = MagicMock()
+    resp.json.return_value = {"choices": [{"finish_reason": finish, "message": {
+        "content": content, "reasoning_content": reasoning}}]}
+    return resp
+
+
+@pytest.mark.parametrize("content,finish", [("", "length"), ("half an ans", "length"), ("", "stop")])
+def test_llm_chat_rejects_cut_off_or_empty_answers(content, finish):
+    main._llm_failures.clear()
+    reply = _llm_reply(content, "Here's a thinking process: ai, api", finish)
+    with patch("campfire_cli.main._llm_config", return_value=_LLM_CFG), \
+            patch("campfire_cli.main.httpx.post", return_value=reply) as post:
+        assert main._llm_chat("p") is None
+        assert post.call_count == 1
+        assert main.clean_description_with_llm("T", "original", "text") == "original"
+        assert main.suggest_tags_with_llm("T", "D", "text", []) == []
+        # suggest-aliases parses the trace on purpose
+        assert "thinking process" in main._llm_chat("p", include_reasoning=True)
+    assert len(main._llm_failures) == 3
+
+
+def test_suggest_tags_drops_prose_but_keeps_real_tags():
+    raw = "Here's a thinking process:\n\n1. pick tags, open source, node.js, ci/cd, web"
+    with patch("campfire_cli.main._llm_chat", return_value=raw):
+        tags = main.suggest_tags_with_llm("T", "D", "t", [])
+    assert not any("thinking" in t for t in tags)
+    assert "opensource" in tags and "web" in tags and len(tags) == 4
+
+
+def test_fetch_metadata_reports_llm_failure_then_resets():
+    page = MagicMock(text="<title>Page</title><p>Hello</p>")
+    err = httpx.HTTPStatusError("400", request=MagicMock(), response=MagicMock(status_code=400))
+    with patch("campfire_cli.main._llm_config", return_value=_LLM_CFG), \
+            patch("campfire_cli.main.get_existing_tags", return_value=[]), \
+            patch("campfire_cli.main.httpx.get", return_value=page), \
+            patch("campfire_cli.main.httpx.post", side_effect=err) as post:
+        assert main.fetch_metadata("https://example.com/")["_source"] == "PARTIAL (generic, LLM failed: HTTP 400)"
+        post.side_effect = None
+        post.return_value = _llm_reply("web")
+        assert main.fetch_metadata("https://example.com/")["_source"] == "SUCCESS (generic)"
+    assert main._fetch_status_style("PARTIAL (x)") == "yellow"
