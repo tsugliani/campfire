@@ -12,7 +12,7 @@
     <title>{{ .Site.Title }}</title>
     <link>{{ .Site.BaseURL }}</link>
     <description>{{ .Site.Params.description }}</description>
-    <language>{{ .Site.LanguageCode }}</language>
+    <language>{{ .Site.Params.languageCode }}</language>
     <lastBuildDate>{{ now.Format "Mon, 02 Jan 2006 15:04:05 -0700" }}</lastBuildDate>
     <atom:link href="{{ "index.xml" | absURL }}" rel="self" type="application/rss+xml" />
     {{- range $pages }}
@@ -21,7 +21,7 @@
       <link>{{ .Params.url_link }}</link>
       <guid>{{ .Permalink }}</guid>
       <pubDate>{{ .Date.Format "Mon, 02 Jan 2006 15:04:05 -0700" }}</pubDate>
-      <description>{{ .Params.description | html }}</description>
+      <description>{{ .Description | html }}</description>
       {{- range .Params.tags }}
       <category>{{ . }}</category>
       {{- end }}

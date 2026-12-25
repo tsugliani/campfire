@@ -1,11 +1,11 @@
 baseURL = "https://campfire.tsugliani.fr/"
-languageCode = "en-us"
 title = "Campfire"
 
 [taxonomies]
   tag = "tags"
 
 [params]
+  languageCode = "en-us"
   description = "Weekly curated links, shared around the tech campfire"
   enableAddComment = false
 
